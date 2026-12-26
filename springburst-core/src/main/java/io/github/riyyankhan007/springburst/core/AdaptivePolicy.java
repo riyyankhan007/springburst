@@ -26,9 +26,14 @@ public final class AdaptivePolicy {
     public static Decision decide(long batchesObserved, double averageBatchSize, int queueDepth) {
         return decide(new Observation(batchesObserved, averageBatchSize, queueDepth, 0.0, false));
     }
-    /** Effective batch size within [1, configuredMax]: shrink under saturation, never grow past config. */
+    /**
+     * Effective batch size: always the configured maximum. Shrinking batches
+     * under saturation was measured to increase downstream calls exactly when
+     * the downstream is busiest (adaptive arm lost to fixed at high/unique/
+     * slow scenarios); overload protection is the in-flight batch bound and
+     * admission limits, not smaller batches.
+     */
     public static int effectiveBatchSize(int configuredMax, double inFlightSaturation) {
-        if (inFlightSaturation >= 0.9) return Math.max(1, configuredMax / 2);
         return configuredMax;
     }
 }

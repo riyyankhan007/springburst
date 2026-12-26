@@ -2,7 +2,7 @@
 | ID | Severity | Status | Defect | Fix | Regression test |
 |---|---|---|---|---|---|
 | SB-D01 | high | FIXED (pending exact-candidate CI) | maxInFlightBatches semaphore allocated, never enforced | In-flight count per queue checked in tryDrainLocked; queued remainder flushed on batch completion | AdversarialTest.inFlightBatchLimitEnforced |
-| SB-D02 | high | FIXED (pending CI) | Deadline checked only at dispatch; queued waiter expired late, late result could succeed | Per-waiter monotonic expiry task; deadline re-checked at completion claim | deadlineExpiresWhileQueuedAndLateResultDiscarded, deadlineAfterDispatchLateSuccessDoesNotComplete |
+| SB-D02 | high | FIXED (pending CI) | Deadline checked only at dispatch; queued waiter expired late, late result could succeed | Monotonic deadline sweeper (5ms; was per-waiter timer, see SB-D15); deadline re-checked at completion claim | deadlineExpiresWhileQueuedAndLateResultDiscarded, deadlineAfterDispatchLateSuccessDoesNotComplete |
 | SB-D03 | medium | FIXED (pending CI) | Adaptive bypass used queueDepth=0 approximation | Actual queue depth + EWMA batch size + saturation + hysteresis in AdaptivePolicy | adaptiveHysteresisAndOverload |
 | SB-D04 | high | FIXED (pending CI) | Duplicate waiters bypassed global pending limit | Pending check before dedup join; duplicates count | duplicateWaitersCountTowardPending |
 | SB-D05 | high | FIXED (pending CI) | Dispatched waiters not counted in pending (decremented at dispatch) | Pending = admitted non-terminal, decremented only at terminal claim | dispatchedWaitersCountTowardPending |
@@ -15,3 +15,5 @@
 | SB-D12 | low | FIXED (pending CI) | Metrics had no canceled/dispatched counters; reconciliation impossible | Added canceled + dispatchedWaiters; documented reconciliation | cancelledWaiterReclaimedAndMetricsReconcile |
 No defect is marked closed on source inspection alone: FIXED here means fix + regression test in tree; closure requires exact-candidate CI green (see release gates). Release NO-GO.
 | SB-D13 | high | FIXED (pending CI) | Duplicate joining dispatched entry during completion snapshot stranded (found by seeded stress); stale flush generation clobber | Entry.completing flag: joiners after snapshot start fresh entry; flush generation guard | seededStressCancelTimeoutCloseRaces, concurrentSubmittersCorrectMapping |
+| SB-D14 | high | FIXED (pending CI) | Adaptive bypass could never exit: no batches observed while bypassing, EWMA frozen, queue depth 0 | Re-probe batching every 100 bypassed submissions | adaptiveBypassReprobesAndRecovers |
+| SB-D15 | medium | FIXED (pending CI) | Adaptive batch shrink under saturation increased downstream calls when busiest; per-waiter deadline timers + per-waiter completion lock/scan split batches | No shrink (in-flight bound is overload protection); 5ms deadline sweeper; batched completion bookkeeping; LongAdder metrics | adaptiveHysteresisAndOverload (updated), benchmark v2 |

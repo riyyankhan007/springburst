@@ -2,8 +2,10 @@ package io.github.riyyankhan007.springburst.core;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -36,8 +38,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * the internal coordination lock; all state is bounded by {@link Policy}:
  * pending waiters (including duplicate waiters and dispatched waiters),
  * waiters per key, active scopes, batch size and in-flight batches are all
- * enforced at admission/dispatch. Deadlines are enforced by a per-waiter
- * monotonic expiry task and re-checked after dispatch: a late downstream
+ * enforced at admission/dispatch. Deadlines are enforced by a 5ms sweeper
+ * monotonic deadline sweeper and re-checked after dispatch: a late downstream
  * result never completes an expired waiter successfully.
  */
 public final class BurstEngine implements AutoCloseable {
@@ -52,6 +54,8 @@ public final class BurstEngine implements AutoCloseable {
     private final ScheduledExecutorService scheduler;
     private volatile boolean closed;
     private long pendingWaiters; // admitted, non-terminal (queued + dispatched, duplicates included)
+    /** All admitted non-terminal waiters, for the deadline sweeper. Guarded by lock. */
+    private final Set<Waiter<?>> pendingWaiterSet = new HashSet<>();
 
     private record QueueKey(String operationId, String version, ScopeKey scope) {}
 
@@ -60,6 +64,7 @@ public final class BurstEngine implements AutoCloseable {
         double ewmaBatchSize;
         boolean bypassing;
         long pendingForOp;
+        long bypassedSinceProbe;
     }
 
     private final class Waiter<V> {
@@ -67,7 +72,7 @@ public final class BurstEngine implements AutoCloseable {
         final long deadlineNanos;
         final AtomicBoolean terminalClaimed = new AtomicBoolean();
         Entry<?, V> entry; // guarded by lock
-        ScheduledFuture<?> expiryTask; // guarded by lock
+        String operationId; // guarded by lock
         Waiter(long deadlineNanos) {
             this.deadlineNanos = deadlineNanos;
             this.future = new CompletableFuture<>() {
@@ -113,6 +118,22 @@ public final class BurstEngine implements AutoCloseable {
             t.setDaemon(true);
             return t;
         });
+        // One deadline sweeper instead of a scheduled task per waiter: per-waiter
+        // timers serialized admission on the scheduler queue and stretched
+        // arrivals beyond the batch window, splitting batches (profiling,
+        // docs/competitive-validation.md). Expiry precision is <=5ms; dispatch
+        // and completion still re-check deadlines exactly.
+        this.scheduler.scheduleAtFixedRate(this::sweepDeadlines, 5, 5, TimeUnit.MILLISECONDS);
+    }
+
+    private void sweepDeadlines() {
+        List<Waiter<?>> due = new ArrayList<>();
+        long now = System.nanoTime();
+        synchronized (lock) {
+            for (Waiter<?> w : pendingWaiterSet)
+                if (now >= w.deadlineNanos && !w.terminalClaimed.get()) due.add(w);
+        }
+        for (Waiter<?> w : due) expire(w);
     }
 
     public Mode mode() { return mode.get(); }
@@ -137,43 +158,43 @@ public final class BurstEngine implements AutoCloseable {
         Objects.requireNonNull(operationId, "operationId");
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(options, "options");
-        metrics.submitted.incrementAndGet();
+        metrics.submitted.increment();
         Operation<K, V> op;
         synchronized (lock) { op = (Operation<K, V>) operations.get(operationId); }
         if (op == null) {
-            metrics.rejected.incrementAndGet();
+            metrics.rejected.increment();
             return CompletableFuture.failedFuture(new IllegalArgumentException("unknown operation"));
         }
         if (closed) {
-            metrics.rejected.incrementAndGet();
+            metrics.rejected.increment();
             return CompletableFuture.failedFuture(new Exceptions.RejectedException("engine-closed"));
         }
         Mode current = mode.get();
         boolean eligible = options.scope() != null && !options.callerTransaction();
         if (current == Mode.OFF || !eligible) {
-            metrics.bypassed.incrementAndGet();
+            metrics.bypassed.increment();
             return individual(op, key);
         }
         if (current == Mode.OBSERVE) {
-            metrics.eligible.incrementAndGet();
-            metrics.observedEligible.incrementAndGet();
+            metrics.eligible.increment();
+            metrics.observedEligible.increment();
             return individual(op, key);
         }
-        metrics.eligible.incrementAndGet();
+        metrics.eligible.increment();
         return admit(op, key, options);
     }
 
     private <K, V> CompletableFuture<V> individual(Operation<K, V> op, K key) {
-        metrics.individualCalls.incrementAndGet();
+        metrics.individualCalls.increment();
         try {
             CompletionStage<V> stage = Objects.requireNonNull(op.individual.apply(key), "individual handler returned null");
             return stage.toCompletableFuture().whenComplete((v, e) -> {
-                if (e == null) metrics.succeeded.incrementAndGet();
-                else if (e instanceof java.util.concurrent.CancellationException) metrics.canceled.incrementAndGet();
-                else metrics.failed.incrementAndGet();
+                if (e == null) metrics.succeeded.increment();
+                else if (e instanceof java.util.concurrent.CancellationException) metrics.canceled.increment();
+                else metrics.failed.increment();
             });
         } catch (Throwable t) {
-            metrics.failed.incrementAndGet();
+            metrics.failed.increment();
             return CompletableFuture.failedFuture(t);
         }
     }
@@ -189,14 +210,14 @@ public final class BurstEngine implements AutoCloseable {
         boolean bypassAdaptive = false;
         synchronized (lock) {
             if (closed) {
-                metrics.rejected.incrementAndGet();
+                metrics.rejected.increment();
                 return CompletableFuture.failedFuture(new Exceptions.RejectedException("engine-closed"));
             }
             OpStats st = stats.get(op.id);
             // Global pending bound applies to every waiter, duplicates included,
             // queued and dispatched alike. Per-operation pending uses same bound.
             if (pendingWaiters >= policy.maxPending() || st.pendingForOp >= policy.maxPending()) {
-                metrics.rejected.incrementAndGet();
+                metrics.rejected.increment();
                 return CompletableFuture.failedFuture(new Exceptions.RejectedException("max-pending"));
             }
             Map<Object, Entry<?, ?>> dedup = inFlightEntries.get(queueKey);
@@ -204,11 +225,11 @@ public final class BurstEngine implements AutoCloseable {
             if (existing != null && existing.completing) existing = null; // completion snapshot taken; start fresh
             if (existing != null) {
                 if (existing.waiters.size() >= policy.maxWaitersPerKey()) {
-                    metrics.rejected.incrementAndGet();
+                    metrics.rejected.increment();
                     return CompletableFuture.failedFuture(new Exceptions.RejectedException("max-waiters-per-key"));
                 }
                 joinLocked(op, waiter, existing);
-                metrics.deduplicated.incrementAndGet();
+                metrics.deduplicated.increment();
                 return waiter.future;
             }
             if (policy.adaptive()) {
@@ -217,13 +238,22 @@ public final class BurstEngine implements AutoCloseable {
                 var decision = AdaptivePolicy.decide(new AdaptivePolicy.Observation(
                         st.batchesObserved, st.ewmaBatchSize, queueDepth, saturation, st.bypassing));
                 st.bypassing = decision.bypass();
-                if (decision.bypass()) bypassAdaptive = true;
+                if (decision.bypass()) {
+                    // SB-D14: while bypassing no batches are observed, so EWMA
+                    // freezes and queue depth stays 0 -- bypass could never
+                    // exit when traffic rises. Re-probe through the batching
+                    // path every 100 bypassed submissions to re-measure.
+                    if (++st.bypassedSinceProbe >= 100) {
+                        st.bypassedSinceProbe = 0;
+                        st.bypassing = false;
+                    } else bypassAdaptive = true;
+                } else st.bypassedSinceProbe = 0;
             }
             if (!bypassAdaptive) {
                 QueueState queue = queues.get(queueKey);
                 if (queue == null) {
                     if (activeScopesLocked(op.id) >= policy.maxScopes()) {
-                        metrics.rejected.incrementAndGet();
+                        metrics.rejected.increment();
                         return CompletableFuture.failedFuture(new Exceptions.RejectedException("max-scopes"));
                     }
                     queue = new QueueState();
@@ -242,7 +272,7 @@ public final class BurstEngine implements AutoCloseable {
             }
         }
         if (bypassAdaptive) {
-            metrics.bypassed.incrementAndGet();
+            metrics.bypassed.increment();
             return individual(op, key); // callback outside lock
         }
         if (toDispatch != null && !toDispatch.isEmpty()) dispatch(op, queueKey, toDispatch);
@@ -252,17 +282,11 @@ public final class BurstEngine implements AutoCloseable {
     private <K, V> void joinLocked(Operation<K, V> op, Waiter<V> waiter, Entry<K, V> entry) {
         entry.waiters.add(waiter);
         waiter.entry = entry;
+        waiter.operationId = op.id;
         pendingWaiters++;
+        pendingWaiterSet.add(waiter);
         stats.get(op.id).pendingForOp++;
-        metrics.admitted.incrementAndGet();
-        long delay = Math.max(0, waiter.deadlineNanos - System.nanoTime());
-        try {
-            waiter.expiryTask = scheduler.schedule(() -> expire(waiter), delay, TimeUnit.NANOSECONDS);
-        } catch (RejectedExecutionException e) {
-            // Scheduler shut down (close race): expire immediately outside lock via claim in expire().
-            waiter.expiryTask = null;
-            Thread.ofVirtual().start(() -> expire(waiter));
-        }
+        metrics.admitted.increment();
     }
 
     private int actualQueueDepthLocked(String operationId) {
@@ -289,6 +313,19 @@ public final class BurstEngine implements AutoCloseable {
 
     private void scheduleFlushLocked(Operation<?, ?> op, QueueKey queueKey, QueueState queue, long earliestDeadlineNanos) {
         long waitNanos = op.policy.maxWait().toNanos();
+        if (op.policy.adaptive()) {
+            // Scale the window with observed batch size: at low traffic a full
+            // window only adds latency (batches stay tiny); at high traffic the
+            // full window is kept for utilization. Never exceeds maxWait.
+            OpStats st = stats.get(op.id);
+            if (st != null && st.batchesObserved >= 20 && st.ewmaBatchSize < 4.0) {
+                // Only at genuinely low traffic: scaling at moderate EWMA
+                // shrinks batches, which shrinks EWMA further (feedback loop
+                // into bypass, measured in profiling).
+                double factor = Math.max(0.1, st.ewmaBatchSize / 8.0);
+                waitNanos = (long) (waitNanos * factor);
+            }
+        }
         long slack = earliestDeadlineNanos - System.nanoTime();
         // Flush by size, age (maxWait) or earliest deadline, whichever first.
         long delay = Math.max(0, Math.min(waitNanos, slack));
@@ -382,7 +419,7 @@ public final class BurstEngine implements AutoCloseable {
                 }
             }
         }
-        for (Completion<V> c : expired) finishWaiter(op, c);
+        finishWaiters(op, expired);
         if (live.isEmpty()) {
             synchronized (lock) { for (Entry<K, V> e : batch) e.completing = true; }
             finishBatch(op, queueKey, batch);
@@ -391,10 +428,10 @@ public final class BurstEngine implements AutoCloseable {
         Set<K> keys = new LinkedHashSet<>();
         int waiterCount = 0;
         for (Entry<K, V> e : live) { keys.add(e.key); waiterCount += e.waiters.size(); }
-        metrics.batches.incrementAndGet();
-        metrics.uniqueKeys.addAndGet(keys.size());
-        metrics.bulkCalls.incrementAndGet();
-        metrics.dispatchedWaiters.addAndGet(waiterCount);
+        metrics.batches.increment();
+        metrics.uniqueKeys.add(keys.size());
+        metrics.bulkCalls.increment();
+        metrics.dispatchedWaiters.add(waiterCount);
         synchronized (lock) {
             OpStats st = stats.get(op.id);
             st.batchesObserved++;
@@ -415,39 +452,40 @@ public final class BurstEngine implements AutoCloseable {
     private <K, V> void completeBatch(Operation<K, V> op, QueueKey queueKey, List<Entry<K, V>> batch,
                                       List<Entry<K, V>> live, Map<K, Outcome<V>> result, Throwable error) {
         synchronized (lock) { for (Entry<K, V> e : batch) e.completing = true; }
+        Map<Entry<K, V>, List<Waiter<V>>> waitersByEntry = snapshotAllWaiters(live);
         List<Completion<V>> completions = new ArrayList<>();
         long now = System.nanoTime();
         if (error != null) {
-            for (Entry<K, V> e : live) for (Waiter<V> w : snapshotWaiters(e)) claimInto(completions, w, null, error, now);
+            for (Entry<K, V> e : live) for (Waiter<V> w : waitersByEntry.get(e)) claimInto(completions, w, null, error, now);
         } else if (result == null) {
-            metrics.protocolErrors.incrementAndGet();
+            metrics.protocolErrors.increment();
             var pe = new Exceptions.ProtocolException("null result map");
-            for (Entry<K, V> e : live) for (Waiter<V> w : snapshotWaiters(e)) claimInto(completions, w, null, pe, now);
+            for (Entry<K, V> e : live) for (Waiter<V> w : waitersByEntry.get(e)) claimInto(completions, w, null, pe, now);
         } else {
             Set<K> keys = new LinkedHashSet<>();
             for (Entry<K, V> e : live) keys.add(e.key);
             boolean unexpected = result.keySet().stream().anyMatch(k -> !keys.contains(k));
             if (unexpected) {
-                metrics.protocolErrors.incrementAndGet();
+                metrics.protocolErrors.increment();
                 var pe = new Exceptions.ProtocolException("unexpected key");
-                for (Entry<K, V> e : live) for (Waiter<V> w : snapshotWaiters(e)) claimInto(completions, w, null, pe, now);
+                for (Entry<K, V> e : live) for (Waiter<V> w : waitersByEntry.get(e)) claimInto(completions, w, null, pe, now);
             } else {
                 for (Entry<K, V> entry : live) {
                     Outcome<V> outcome = result.get(entry.key);
                     if (outcome == null) {
                         if (op.policy.missingKeyIsNotFound()) outcome = Outcome.notFound();
                         else {
-                            metrics.protocolErrors.incrementAndGet();
+                            metrics.protocolErrors.increment();
                             var pe = new Exceptions.ProtocolException("missing key");
-                            for (Waiter<V> w : snapshotWaiters(entry)) claimInto(completions, w, null, pe, now);
+                            for (Waiter<V> w : waitersByEntry.get(entry)) claimInto(completions, w, null, pe, now);
                             continue;
                         }
                     }
                     switch (outcome) {
-                        case Outcome.Found<V> f -> { for (Waiter<V> w : snapshotWaiters(entry)) claimInto(completions, w, f.value(), null, now); }
-                        case Outcome.NotFound<V> ignored -> { var e2 = new Exceptions.NotFoundException(); for (Waiter<V> w : snapshotWaiters(entry)) claimInto(completions, w, null, e2, now); }
-                        case Outcome.Unauthorized<V> ignored -> { var e2 = new Exceptions.UnauthorizedException(); for (Waiter<V> w : snapshotWaiters(entry)) claimInto(completions, w, null, e2, now); }
-                        case Outcome.Failed<V> f -> { for (Waiter<V> w : snapshotWaiters(entry)) claimInto(completions, w, null, f.error(), now); }
+                        case Outcome.Found<V> f -> { for (Waiter<V> w : waitersByEntry.get(entry)) claimInto(completions, w, f.value(), null, now); }
+                        case Outcome.NotFound<V> ignored -> { var e2 = new Exceptions.NotFoundException(); for (Waiter<V> w : waitersByEntry.get(entry)) claimInto(completions, w, null, e2, now); }
+                        case Outcome.Unauthorized<V> ignored -> { var e2 = new Exceptions.UnauthorizedException(); for (Waiter<V> w : waitersByEntry.get(entry)) claimInto(completions, w, null, e2, now); }
+                        case Outcome.Failed<V> f -> { for (Waiter<V> w : waitersByEntry.get(entry)) claimInto(completions, w, null, f.error(), now); }
                     }
                 }
             }
@@ -456,18 +494,26 @@ public final class BurstEngine implements AutoCloseable {
         // submission after cleanup starts fresh work (no completed-value cache),
         // and waiters that joined while dispatched are already in the snapshot.
         finishBatch(op, queueKey, batch);
-        for (Completion<V> c : completions) finishWaiter(op, c);
+        finishWaiters(op, completions);
     }
 
-    private <V> List<Waiter<V>> snapshotWaiters(Entry<?, V> entry) {
+    /** Waiter snapshots for a whole batch under ONE lock acquisition (was one
+     *  per entry, blocking admission during completion). Duplicate waiters may
+     *  have joined the original dispatched entry after dispatch; merge them. */
+    private <K, V> Map<Entry<K, V>, List<Waiter<V>>> snapshotAllWaiters(List<Entry<K, V>> live) {
+        Map<Entry<K, V>, List<Waiter<V>>> out = new IdentityHashMap<>();
         synchronized (lock) {
-            // Live entry is a snapshot copy, but duplicate waiters may have joined
-            // the original dispatched entry after dispatch; merge from original.
-            List<Waiter<V>> out = new ArrayList<>(entry.waiters);
-            if (entry.original != null)
-                for (Waiter<V> w : entry.original.waiters) if (!out.contains(w)) out.add(w);
-            return out;
+            for (Entry<K, V> entry : live) {
+                List<Waiter<V>> waiters = new ArrayList<>(entry.waiters);
+                if (entry.original != null) {
+                    Set<Waiter<V>> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+                    seen.addAll(waiters);
+                    for (Waiter<V> w : entry.original.waiters) if (seen.add(w)) waiters.add(w);
+                }
+                out.put(entry, waiters);
+            }
         }
+        return out;
     }
 
     private <V> void claimInto(List<Completion<V>> out, Waiter<V> w, V value, Throwable error, long now) {
@@ -479,12 +525,32 @@ public final class BurstEngine implements AutoCloseable {
         }
     }
 
-    /** Terminal bookkeeping + future completion. Never called under lock. */
-    private <K, V> void finishWaiter(Operation<K, V> op, Completion<V> c) {
-        onWaiterTerminal(c.waiter(), c.expired() ? Terminal.EXPIRED
-                : c.error() == null ? Terminal.SUCCEEDED : Terminal.FAILED, op);
-        if (c.error() == null) c.waiter().future.complete(c.value());
-        else c.waiter().future.completeExceptionally(c.error());
+    /**
+     * Terminal bookkeeping for a whole batch under one lock acquisition, then
+     * future completion outside the lock. Per-waiter lock/scan bookkeeping
+     * staggered waiter completion and split subsequent batches (profiling).
+     */
+    private <K, V> void finishWaiters(Operation<K, V> op, List<Completion<V>> completions) {
+        if (completions.isEmpty()) return;
+        long succeeded = 0, failed = 0, expired = 0;
+        synchronized (lock) {
+            OpStats st = stats.get(op.id);
+            for (Completion<V> c : completions) {
+                Waiter<V> w = c.waiter();
+                pendingWaiterSet.remove(w);
+                if (w.entry != null) { w.entry.waiters.remove(w); w.entry = null; }
+                if (c.expired()) expired++; else if (c.error() == null) succeeded++; else failed++;
+            }
+            pendingWaiters = Math.max(0, pendingWaiters - completions.size());
+            if (st != null) st.pendingForOp = Math.max(0, st.pendingForOp - completions.size());
+        }
+        if (succeeded > 0) metrics.succeeded.add(succeeded);
+        if (failed > 0) metrics.failed.add(failed);
+        if (expired > 0) metrics.expired.add(expired);
+        for (Completion<V> c : completions) {
+            if (c.error() == null) c.waiter().future.complete(c.value());
+            else c.waiter().future.completeExceptionally(c.error());
+        }
     }
 
     private void expire(Waiter<?> waiter) {
@@ -499,15 +565,12 @@ public final class BurstEngine implements AutoCloseable {
         synchronized (lock) {
             pendingWaiters = Math.max(0, pendingWaiters - 1);
             Operation<?, ?> op = opHint;
-            if (op == null && waiter.entry != null) {
-                // Find op via queue key of its entry if still indexed; else scan stats by entry owner.
-                op = findOpForWaiterLocked(waiter);
-            }
+            if (op == null && waiter.operationId != null) op = operations.get(waiter.operationId);
+            pendingWaiterSet.remove(waiter);
             if (op != null) {
                 OpStats st = stats.get(op.id);
                 if (st != null) st.pendingForOp = Math.max(0, st.pendingForOp - 1);
             }
-            if (waiter.expiryTask != null) { waiter.expiryTask.cancel(false); waiter.expiryTask = null; }
             // Remove canceled/expired waiter from its queued entry so it retains
             // no memory and an all-terminal entry leaves queue + dedup index.
             Entry<?, ?> entry = waiter.entry;
@@ -520,18 +583,11 @@ public final class BurstEngine implements AutoCloseable {
             waiter.entry = null;
         }
         switch (kind) {
-            case SUCCEEDED -> metrics.succeeded.incrementAndGet();
-            case FAILED -> metrics.failed.incrementAndGet();
-            case EXPIRED -> metrics.expired.incrementAndGet();
-            case CANCELED -> metrics.canceled.incrementAndGet();
+            case SUCCEEDED -> metrics.succeeded.increment();
+            case FAILED -> metrics.failed.increment();
+            case EXPIRED -> metrics.expired.increment();
+            case CANCELED -> metrics.canceled.increment();
         }
-    }
-
-    private Operation<?, ?> findOpForWaiterLocked(Waiter<?> waiter) {
-        for (var e : inFlightEntries.entrySet())
-            for (Entry<?, ?> entry : e.getValue().values())
-                if (entry == waiter.entry) return operations.get(e.getKey().operationId());
-        return null;
     }
 
     private void removeEntryLocked(Entry<?, ?> entry) {

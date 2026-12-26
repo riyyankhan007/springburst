@@ -26,6 +26,12 @@ public final class BenchmarkMain {
     static final AtomicLong sqlCalls = new AtomicLong();
     static String jdbcUrl, dbKind;
     static final ArrayBlockingQueue<Connection> pool = new ArrayBlockingQueue<>(16);
+    // Dedicated downstream executor for every arm (previously common-pool
+    // supplyAsync, parallelism ~cores-1, bottlenecked bulk arms unevenly:
+    // Request Batcher runs bulk on its own runner thread). Sized to pool.
+    static final ExecutorService downstream = Executors.newFixedThreadPool(16, r -> {
+        Thread t = new Thread(r, "bench-downstream"); t.setDaemon(true); return t;
+    });
 
     record Req(long id, String tenant) {}
     record Result(String arm, String scenario, int requests, long sqlCalls, long correct,
@@ -46,6 +52,8 @@ public final class BenchmarkMain {
             {"unique-keys", 100, 2000, 1, 0},
             {"mixed-tenants", 100, 500, 8, 0},
             {"slow-downstream", 32, 500, 1, 5},
+            {"network-latency-2ms", 32, 500, 1, 2},
+            {"pool-saturation", 100, 500, 1, 5},
         };
         for (Object[] s : scenarios) {
             String name = (String) s[0];
@@ -147,7 +155,7 @@ public final class BenchmarkMain {
                     }
                 } finally { pool.offer(c); }
             } catch (Exception e) { throw new CompletionException(e); }
-        });
+        }, downstream);
     }
 
     static Map<Long, String> bulkJdbc(String tenant, Set<Long> ids, int delay) {
@@ -184,7 +192,7 @@ public final class BenchmarkMain {
                 Map<Long, List<CompletableFuture<String>>> batch;
                 synchronized (e.getValue()) { batch = new HashMap<>(e.getValue()); e.getValue().clear(); }
                 if (batch.isEmpty()) continue;
-                CompletableFuture.supplyAsync(() -> bulkJdbc(e.getKey(), batch.keySet(), delay))
+                CompletableFuture.supplyAsync(() -> bulkJdbc(e.getKey(), batch.keySet(), delay), downstream)
                     .whenComplete((res, err) -> batch.forEach((id, fs) -> fs.forEach(f -> {
                         if (err != null) f.completeExceptionally(err); else f.complete(res.get(id));
                     })));
@@ -245,7 +253,7 @@ public final class BenchmarkMain {
         Result r = runArm("D-dataloader", scenario, reqs, conc, delay, (req, f) -> {
             var loader = loaders.computeIfAbsent(req.tenant(), tenant -> {
                 MappedBatchLoader<Long, String> ml = ids ->
-                    CompletableFuture.supplyAsync(() -> bulkJdbc(tenant, ids, delay));
+                    CompletableFuture.supplyAsync(() -> bulkJdbc(tenant, ids, delay), downstream);
                 return DataLoaderFactory.newMappedDataLoader(ml,
                     DataLoaderOptions.newOptions().setMaxBatchSize(64).setCachingEnabled(false).build());
             });
@@ -269,7 +277,7 @@ public final class BenchmarkMain {
                         Map<Long, Outcome<String>> out = new HashMap<>();
                         ids.forEach(id -> out.put(id, res.containsKey(id) ? Outcome.found(res.get(id)) : Outcome.notFound()));
                         return out;
-                    }))
+                    }, downstream))
                     .policy(new Policy(64, Duration.ofMillis(2), 100_000, 1024, 64, 100_000, adaptive, true))
                     .build());
             }
@@ -305,6 +313,15 @@ public final class BenchmarkMain {
     }
 
     static void setupDb() throws Exception {
+        String envUrl = System.getenv("SPRINGBURST_JDBC_URL");
+        if (envUrl != null && !envUrl.isBlank()) {
+            // CI PostgreSQL service (real PostgreSQL, RG-03 route).
+            jdbcUrl = envUrl; dbKind = "postgresql-service";
+            String user = System.getenv().getOrDefault("SPRINGBURST_JDBC_USER", "postgres");
+            String pass = System.getenv().getOrDefault("SPRINGBURST_JDBC_PASSWORD", "postgres");
+            for (int i = 0; i < 16; i++) pool.offer(DriverManager.getConnection(jdbcUrl, user, pass));
+            seed(); return;
+        }
         EmbeddedPostgres pg = null;
         try {
             pg = EmbeddedPostgres.builder().setPort(0).start();
@@ -319,6 +336,10 @@ public final class BenchmarkMain {
         String user = dbKind.startsWith("postgresql") ? "postgres" : "sa";
         String pass = dbKind.startsWith("postgresql") ? "postgres" : "";
         for (int i = 0; i < 16; i++) pool.offer(DriverManager.getConnection(jdbcUrl, user, pass));
+        seed();
+    }
+
+    static void seed() throws Exception {
         Connection c = borrow();
         try (Statement st = c.createStatement()) {
             st.execute("drop table if exists products");

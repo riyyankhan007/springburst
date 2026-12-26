@@ -324,8 +324,24 @@ class AdversarialTest {
         assertFalse(AdaptivePolicy.decide(new AdaptivePolicy.Observation(31, 1.0, 3, 0.0, true)).bypass());
         // overload never bypasses to individual
         assertFalse(AdaptivePolicy.decide(new AdaptivePolicy.Observation(30, 1.0, 0, 1.0, false)).bypass());
-        assertEquals(32, AdaptivePolicy.effectiveBatchSize(64, 0.95));
+        assertEquals(64, AdaptivePolicy.effectiveBatchSize(64, 0.95)); // no shrink under saturation: smaller batches = more downstream calls when busiest
         assertEquals(64, AdaptivePolicy.effectiveBatchSize(64, 0.5));
+    }
+
+    @Test void adaptiveBypassReprobesAndRecovers() throws Exception {
+        // SB-D14: bypass froze EWMA/queue-depth so it could never exit.
+        var bulkCalls = new AtomicInteger(); var individualCalls = new AtomicInteger();
+        try (var e = new BurstEngine(Mode.ACTIVE)) {
+            e.register(Operation.<Long, String>builder("op")
+                .individual(id -> { individualCalls.incrementAndGet(); return CompletableFuture.completedFuture("v" + id); })
+                .bulk(ids -> { bulkCalls.incrementAndGet(); return CompletableFuture.completedFuture(found(ids)); })
+                .policy(new Policy(64, Duration.ofMillis(1), 10000, 64, 64, 1000, true, true)).build());
+            for (long i = 0; i < 40; i++) e.<Long,String>submit("op", i, SubmitOptions.scoped(S1)).get(5, TimeUnit.SECONDS);
+            int bulkAfterWarmup = bulkCalls.get();
+            for (long i = 40; i < 240; i++) e.<Long,String>submit("op", i, SubmitOptions.scoped(S1)).get(5, TimeUnit.SECONDS);
+            assertTrue(individualCalls.get() > 0, "low-traffic bypass should engage");
+            assertTrue(bulkCalls.get() > bulkAfterWarmup, "bypass must re-probe batching, not stick forever");
+        }
     }
 
     @Test void slowBulkHandlerDoesNotBlockAdmission() throws Exception {
