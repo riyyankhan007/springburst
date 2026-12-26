@@ -1,0 +1,1 @@
+{"seconds":60,"submitted":15652000,"correct":15652000,"incorrect":0,"failed":0,"bulkCalls":235100,"admitted":15652000,"succeeded":15652000,"expired":0,"canceled":0,"rejected":0,"finalPending":0,"finalQueuedKeys":0,"samples":[{"elapsedSec":0,"heapUsedBytes":6615392,"pending":0,"queuedKeys":0,"inFlight":0}]}
