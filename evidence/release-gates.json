@@ -1,0 +1,18 @@
+{
+  "candidate": "PR branch muse/sb-01-core (exact SHA in PR)",
+  "overall": "NO-GO",
+  "gates": {
+    "RG-01": "NOT_RUN",
+    "RG-02": "NOT_RUN",
+    "RG-03": "BLOCKED",
+    "RG-04": "NOT_RUN",
+    "RG-05": "NOT_RUN",
+    "RG-06": "NOT_RUN",
+    "RG-07": "BLOCKED",
+    "RG-08": "NOT_RUN",
+    "RG-09": "NOT_RUN",
+    "RG-10": "BLOCKED",
+    "RG-11": "BLOCKED"
+  },
+  "notes": "SB-01 core increment only. No publish, no spend."
+}
