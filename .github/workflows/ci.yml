@@ -30,3 +30,30 @@ jobs:
         run: mvn -B -pl springburst-benchmarks -am package -DskipTests && java -cp springburst-benchmarks/target/classes:springburst-core/target/classes io.github.riyyankhan007.springburst.benchmarks.SoakMain evidence/soak-results.json 3600
       - uses: actions/upload-artifact@v4
         with: { name: soak-results, path: evidence/soak-results.json }
+  benchmark-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: springburst }
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      SPRINGBURST_JDBC_URL: jdbc:postgresql://localhost:5432/springburst
+      SPRINGBURST_JDBC_USER: postgres
+      SPRINGBURST_JDBC_PASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21', cache: maven }
+      - name: Real PostgreSQL benchmark (RG-03 route)
+        run: |
+          mvn -B -pl springburst-benchmarks -am package -DskipTests
+          mvn -B -pl springburst-benchmarks dependency:build-classpath -Dmdep.outputFile=/tmp/cp.txt -q
+          java -cp "springburst-benchmarks/target/classes:springburst-core/target/classes:$(cat /tmp/cp.txt)" io.github.riyyankhan007.springburst.benchmarks.BenchmarkMain evidence/benchmark-postgres-results.json 2000
+          java -cp "springburst-benchmarks/target/classes:springburst-core/target/classes:$(cat /tmp/cp.txt)" io.github.riyyankhan007.springburst.benchmarks.HttpBenchmarkMain evidence/http-benchmark-results.json 2000
+      - uses: actions/upload-artifact@v4
+        with: { name: benchmark-results, path: 'evidence/*benchmark*.json' }
