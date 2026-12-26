@@ -1,0 +1,59 @@
+name: CI
+on: [push, pull_request]
+permissions: { contents: read }
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        java: ['21', '25']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '${{ matrix.java }}', cache: maven }
+      - name: Verify (Boot 3.5.16)
+        run: mvn -B verify
+      - name: Boot 4.2.1 compile compatibility
+        if: matrix.os == 'ubuntu-latest' && matrix.java == '21'
+        run: mvn -B -Dboot.version=4.2.1 -pl springburst-core,springburst-spring,springburst-spring-boot-autoconfigure,springburst-observability -am test
+  soak:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21', cache: maven }
+      - name: One-hour soak
+        run: mvn -B -pl springburst-benchmarks -am package -DskipTests && java -cp springburst-benchmarks/target/classes:springburst-core/target/classes io.github.riyyankhan007.springburst.benchmarks.SoakMain evidence/soak-results.json 3600
+      - uses: actions/upload-artifact@v4
+        with: { name: soak-results, path: evidence/soak-results.json }
+  benchmark-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: springburst }
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      SPRINGBURST_JDBC_URL: jdbc:postgresql://localhost:5432/springburst
+      SPRINGBURST_JDBC_USER: postgres
+      SPRINGBURST_JDBC_PASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21', cache: maven }
+      - name: Real PostgreSQL benchmark (RG-03 route)
+        run: |
+          mvn -B -pl springburst-benchmarks -am package -DskipTests
+          mvn -B -pl springburst-benchmarks dependency:build-classpath -Dmdep.outputFile=/tmp/cp.txt -q
+          java -cp "springburst-benchmarks/target/classes:springburst-core/target/classes:$(cat /tmp/cp.txt)" io.github.riyyankhan007.springburst.benchmarks.BenchmarkMain evidence/benchmark-postgres-results.json 2000
+          java -cp "springburst-benchmarks/target/classes:springburst-core/target/classes:$(cat /tmp/cp.txt)" io.github.riyyankhan007.springburst.benchmarks.HttpBenchmarkMain evidence/http-benchmark-results.json 2000
+      - uses: actions/upload-artifact@v4
+        with: { name: benchmark-results, path: 'evidence/*benchmark*.json' }

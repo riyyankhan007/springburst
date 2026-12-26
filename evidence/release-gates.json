@@ -1,0 +1,31 @@
+{
+ "candidate": "PR #1 branch muse/sb-01-core, mandate increment (exact SHA after push; local dirty-tree evidence supplementary)",
+ "overall": "NO-GO",
+ "gates": {
+  "RG-01": "NOT_RUN",
+  "RG-02": "NOT_RUN",
+  "RG-03": "BLOCKED",
+  "RG-04": "NOT_RUN",
+  "RG-05": "NOT_RUN",
+  "RG-06": "NOT_RUN",
+  "RG-07": "NOT_RUN",
+  "RG-08": "NOT_RUN",
+  "RG-09": "NOT_RUN",
+  "RG-10": "BLOCKED",
+  "RG-11": "BLOCKED"
+ },
+ "localEvidence": {
+  "tests": "28 run, 0 failures (core 23 incl 15 adversarial, spring 2, boot autoconfigure 3), Boot 3.5.16 and 4.2.1 module tests pass locally",
+  "coreJarBytes": 46568,
+  "coreJarSha256": "a2969fc8b0ea02a87e8b0fc9c1853dbfeb96d726730ca979112059885f2933c0",
+  "benchmark": "evidence/benchmark-results.json H2 fallback (embedded PostgreSQL blocked: Java TCP sandbox), SpringBurst SQL reduction 80-98% except low-traffic 50%, competitors often fewer SQL/lower p95 - see docs/benchmark-results.md",
+  "routingP95Ms": 0.001583,
+  "soak": "60s bounded soak 15.65M submitted/correct, 0 incorrect (evidence/soak-60s.json); 1h soak NOT_RUN, CI job defined"
+ },
+ "blockers": [
+  "CI workflow file needs founder Chrome upload (integration lacks Workflows permission) or permission grant",
+  "Real PostgreSQL benchmark BLOCKED in this environment (Java TCP blocked); H2 labelled fallback only",
+  "1h soak, independent review, namespace/publish approval pending"
+ ],
+ "notes": "No publish, no spend. Dirty-tree local evidence cannot authorize release."
+}
